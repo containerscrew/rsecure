@@ -35,6 +35,7 @@ fn encrypt_and_decrypt_single_file_roundtrip() {
 
     assert!(enc_path.exists());
 
+    fs::remove_file(&file_path).unwrap();
     cargo_bin_cmd!("rsecure")
         .args([
             "decrypt",
@@ -84,6 +85,7 @@ fn encrypt_decrypt_roundtrip_multi_chunk() {
 
     assert!(enc_path.exists());
 
+    fs::remove_file(&file_path).unwrap();
     cargo_bin_cmd!("rsecure")
         .args([
             "decrypt",
@@ -322,8 +324,7 @@ fn decrypt_fails_when_v2_header_is_tampered() {
         .assert()
         .failure();
 
-    // Atomic decrypt writes to <source>.dec.tmp and only renames on success,
-    // so a failed auth check must not leave any plaintext at the final path.
+    // Failed authentication must not leave plaintext at the final path.
     assert!(
         !file_path.exists(),
         "atomic decrypt must not leave partial plaintext after auth failure"
@@ -478,4 +479,255 @@ fn hide_name_writes_opaque_file_and_restores_original_name() {
 
     assert!(secret.exists(), "original filename should be restored");
     assert_eq!(fs::read(&secret).unwrap(), payload);
+}
+
+#[test]
+fn existing_outputs_and_key_are_never_overwritten() {
+    let dir = tempdir().unwrap();
+    let key = dir.path().join("key");
+    let source = dir.path().join("data");
+    let encrypted = dir.path().join("data.enc");
+    fs::write(&key, [7u8; 32]).unwrap();
+    fs::write(&source, b"source").unwrap();
+    fs::write(&encrypted, b"existing").unwrap();
+
+    cargo_bin_cmd!("rsecure")
+        .args(["create-key", "-o", key.to_str().unwrap()])
+        .assert()
+        .failure();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "encrypt",
+            "-r",
+            "-p",
+            key.to_str().unwrap(),
+            "-s",
+            source.to_str().unwrap(),
+        ])
+        .assert()
+        .failure();
+    assert_eq!(fs::read(&key).unwrap(), [7u8; 32]);
+    assert_eq!(fs::read(&source).unwrap(), b"source");
+    assert_eq!(fs::read(&encrypted).unwrap(), b"existing");
+}
+
+#[test]
+fn decrypt_does_not_replace_existing_plaintext() {
+    let dir = tempdir().unwrap();
+    let key = dir.path().join("key");
+    let source = dir.path().join("data");
+    let encrypted = dir.path().join("data.enc");
+    fs::write(&key, [7u8; 32]).unwrap();
+    fs::write(&source, b"original").unwrap();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "encrypt",
+            "-p",
+            key.to_str().unwrap(),
+            "-s",
+            source.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    fs::write(&source, b"existing").unwrap();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "decrypt",
+            "-r",
+            "-p",
+            key.to_str().unwrap(),
+            "-s",
+            encrypted.to_str().unwrap(),
+        ])
+        .assert()
+        .failure();
+    assert_eq!(fs::read(&source).unwrap(), b"existing");
+    assert!(encrypted.exists());
+}
+
+#[test]
+fn directory_encryption_skips_key_and_reports_failures() {
+    let dir = tempdir().unwrap();
+    let key = dir.path().join("key");
+    let source = dir.path().join("data");
+    let encrypted = dir.path().join("data.enc");
+    fs::write(&key, [7u8; 32]).unwrap();
+    fs::write(&source, b"source").unwrap();
+    fs::write(&encrypted, b"existing").unwrap();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "encrypt",
+            "-r",
+            "-p",
+            key.to_str().unwrap(),
+            "-s",
+            dir.path().to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stdout(predicates::str::contains("1 failed"));
+    assert_eq!(fs::read(&key).unwrap(), [7u8; 32]);
+    assert!(source.exists());
+    assert_eq!(fs::read(encrypted).unwrap(), b"existing");
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_encryption_skips_hardlinked_key() {
+    let dir = tempdir().unwrap();
+    let key = dir.path().join("key");
+    let alias = dir.path().join("alias");
+    fs::write(&key, [7u8; 32]).unwrap();
+    fs::hard_link(&key, &alias).unwrap();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "encrypt",
+            "-r",
+            "-p",
+            key.to_str().unwrap(),
+            "-s",
+            dir.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(fs::read(&key).unwrap(), [7u8; 32]);
+    assert_eq!(fs::read(&alias).unwrap(), [7u8; 32]);
+}
+
+#[test]
+fn dry_run_lists_inputs_without_prompting_or_writing() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("data");
+    fs::write(&source, b"source").unwrap();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "encrypt",
+            "--passphrase",
+            "--dry-run",
+            "-r",
+            "-s",
+            source.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Would encrypt:"));
+    assert_eq!(fs::read(&source).unwrap(), b"source");
+    assert!(!dir.path().join("data.enc").exists());
+}
+
+#[test]
+fn invalid_source_returns_failure() {
+    let dir = tempdir().unwrap();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "decrypt",
+            "-s",
+            dir.path().join("missing").to_str().unwrap(),
+        ])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn excessive_argon2_header_is_rejected_before_derivation() {
+    let dir = tempdir().unwrap();
+    let encrypted = dir.path().join("hostile.enc");
+    let mut header = vec![0u8; 67];
+    header[..4].copy_from_slice(b"RSEC");
+    header[4] = 3;
+    header[5] = 1;
+    header[6..10].copy_from_slice(&131_072u32.to_le_bytes());
+    header[42..46].copy_from_slice(&262_145u32.to_le_bytes());
+    header[46..50].copy_from_slice(&1u32.to_le_bytes());
+    header[50] = 1;
+    fs::write(&encrypted, header).unwrap();
+    cargo_bin_cmd!("rsecure")
+        .args(["decrypt", "-s", encrypted.to_str().unwrap()])
+        .write_stdin("password\n")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Argon2 parameters exceed safety limits",
+        ));
+    assert!(!dir.path().join("hostile").exists());
+}
+
+#[test]
+fn trusted_high_cost_file_requires_explicit_override() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("data");
+    let encrypted = dir.path().join("data.enc");
+    fs::write(&source, b"secret").unwrap();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "encrypt",
+            "--passphrase",
+            "--argon2-memory",
+            "8",
+            "--argon2-time",
+            "11",
+            "-r",
+            "-s",
+            source.to_str().unwrap(),
+        ])
+        .write_stdin("password\npassword\n")
+        .assert()
+        .success();
+    cargo_bin_cmd!("rsecure")
+        .args(["decrypt", "-s", encrypted.to_str().unwrap()])
+        .write_stdin("password\n")
+        .assert()
+        .failure();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "decrypt",
+            "--allow-expensive-kdf",
+            "-s",
+            encrypted.to_str().unwrap(),
+        ])
+        .write_stdin("password\n")
+        .assert()
+        .success();
+    assert_eq!(fs::read(source).unwrap(), b"secret");
+}
+
+#[test]
+fn directory_decryption_returns_failure_on_corrupt_file() {
+    let dir = tempdir().unwrap();
+    let key = dir.path().join("key");
+    fs::write(&key, [7u8; 32]).unwrap();
+    fs::write(dir.path().join("bad.enc"), b"broken file").unwrap();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "decrypt",
+            "-p",
+            key.to_str().unwrap(),
+            "-s",
+            dir.path().to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stdout(predicates::str::contains("1 failed"));
+}
+
+#[test]
+fn old_predictable_temporary_paths_are_untouched() {
+    let dir = tempdir().unwrap();
+    let key = dir.path().join("key");
+    let source = dir.path().join("data");
+    let old_temp = dir.path().join("data.enc.tmp");
+    fs::write(&key, [7u8; 32]).unwrap();
+    fs::write(&source, b"source").unwrap();
+    fs::write(&old_temp, b"unrelated").unwrap();
+    cargo_bin_cmd!("rsecure")
+        .args([
+            "encrypt",
+            "-p",
+            key.to_str().unwrap(),
+            "-s",
+            source.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(fs::read(old_temp).unwrap(), b"unrelated");
 }

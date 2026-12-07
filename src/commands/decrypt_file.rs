@@ -18,6 +18,7 @@ use anyhow::{Result, anyhow};
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -28,6 +29,7 @@ use zeroize::{Zeroize, Zeroizing};
 struct DecryptContext {
     keyfile_master_key: Option<Zeroizing<Vec<u8>>>,
     passphrase: Option<Zeroizing<Vec<u8>>>,
+    allow_expensive_kdf: bool,
     // Cache of Argon2 derivations keyed by (params, salt). Re-running Argon2id
     // is expensive (~0.5s by default), so cache across all files in the batch.
     argon2_cache: Mutex<HashMap<Argon2CacheKey, [u8; 32]>>,
@@ -67,6 +69,15 @@ impl DecryptContext {
                 argon2_salt,
                 ..
             } => {
+                if !self.allow_expensive_kdf
+                    && (argon2_params.m_cost > 262_144
+                        || argon2_params.t_cost > 10
+                        || argon2_params.p_cost > 8)
+                {
+                    return Err(anyhow!(
+                        "Argon2 parameters exceed safety limits; use --allow-expensive-kdf only for trusted files"
+                    ));
+                }
                 let passphrase = self.passphrase.as_deref().ok_or_else(|| {
                     anyhow!(
                         "This file is encrypted with a passphrase; rerun rsecure decrypt without -p"
@@ -78,15 +89,15 @@ impl DecryptContext {
                     p_cost: argon2_params.p_cost,
                     salt: *argon2_salt,
                 };
-                {
-                    let cache = self.argon2_cache.lock().unwrap();
-                    if let Some(k) = cache.get(&cache_key) {
-                        return Ok(MasterKey::Owned(*k));
-                    }
+                let mut cache = self
+                    .argon2_cache
+                    .lock()
+                    .map_err(|_| anyhow!("Argon2 cache lock poisoned"))?;
+                if let Some(k) = cache.get(&cache_key) {
+                    return Ok(MasterKey::Owned(*k));
                 }
                 let derived = derive_master_key_argon2(passphrase, argon2_salt, argon2_params)?;
-                {
-                    let mut cache = self.argon2_cache.lock().unwrap();
+                if cache.len() < 32 {
                     cache.insert(cache_key, *derived);
                 }
                 Ok(MasterKey::Owned(*derived))
@@ -137,25 +148,21 @@ fn decrypt_file_stream(
     should_remove: bool,
     show_progress: bool,
 ) -> Result<()> {
-    let tmp_dest = format!("{source}.dec.tmp");
-
-    match decrypt_to_path(ctx, source, &tmp_dest, show_progress) {
-        Ok(recovered_name) => {
-            let final_dest = match recovered_name {
-                Some(name) => recovered_dest(source, &name),
-                None => default_decrypt_dest(source),
-            };
-            fs::rename(&tmp_dest, &final_dest)?;
-            if should_remove {
-                fs::remove_file(source)?;
-            }
-            Ok(())
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_dest);
-            Err(e)
-        }
+    let parent = Path::new(source)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    let recovered_name = decrypt_to_path(ctx, source, tmp.as_file_mut(), show_progress)?;
+    let final_dest = match recovered_name {
+        Some(name) => recovered_dest(source, &name),
+        None => default_decrypt_dest(source),
+    };
+    tmp.persist_noclobber(&final_dest)?;
+    if should_remove {
+        fs::remove_file(source)?;
     }
+    Ok(())
 }
 
 /// Decrypt `source` into `tmp_dest`. Returns the recovered original filename
@@ -163,7 +170,7 @@ fn decrypt_file_stream(
 fn decrypt_to_path(
     ctx: &DecryptContext,
     source: &str,
-    tmp_dest: &str,
+    dest_file: &mut File,
     show_progress: bool,
 ) -> Result<Option<String>> {
     let mut source_file = File::open(source)?;
@@ -178,13 +185,12 @@ fn decrypt_to_path(
             let key = aes_gcm::Key::<Aes256Gcm>::from_slice(master_key.as_bytes());
             let cipher = Aes256Gcm::new(key);
             let decryptor = stream::DecryptorBE32::from_aead(cipher, &(*nonce).into());
-            let mut dest_file = File::create(tmp_dest)?;
             let mut buffer = vec![0u8; CHUNK_SIZE as usize + AEAD_TAG_LEN];
             let pb = build_decrypt_progress(file_size, header_offset, show_progress);
             // v1 never carries an embedded name.
             return drive_decrypt_loop(
                 &mut source_file,
-                &mut dest_file,
+                dest_file,
                 decryptor,
                 &mut buffer,
                 &[],
@@ -215,7 +221,7 @@ fn decrypt_to_path(
     if header.has_encrypted_name() {
         // The plaintext starts with `[u32 LE name_len][name]`; strip it back
         // off through the writer adaptor and recover the original filename.
-        let mut writer = NameStrippingWriter::new(File::create(tmp_dest)?);
+        let mut writer = NameStrippingWriter::new(dest_file);
         drive_decrypt_loop(
             &mut source_file,
             &mut writer,
@@ -232,15 +238,7 @@ fn decrypt_to_path(
         validate_embedded_name(&name)?;
         Ok(Some(name))
     } else {
-        let mut dest_file = File::create(tmp_dest)?;
-        drive_decrypt_loop(
-            &mut source_file,
-            &mut dest_file,
-            decryptor,
-            &mut buffer,
-            aad,
-            pb,
-        )?;
+        drive_decrypt_loop(&mut source_file, dest_file, decryptor, &mut buffer, aad, pb)?;
         Ok(None)
     }
 }
@@ -445,22 +443,56 @@ fn batch_needs_passphrase(source: &str) -> bool {
 }
 
 pub fn run(dec_args: DecryptionArgs) -> Result<()> {
+    let source = &dec_args.common.source;
+    let mut skipped = 0usize;
+    let sources = if is_dir(source) {
+        let mut files = Vec::new();
+        for entry in WalkDir::new(source) {
+            let entry = entry?;
+            if !entry.path().is_file() {
+                continue;
+            }
+            if entry.path().extension().is_some_and(|ext| ext == "enc") {
+                files.push(entry.path().to_string_lossy().to_string());
+            } else {
+                skipped += 1;
+            }
+        }
+        files
+    } else if is_file(source) {
+        vec![source.clone()]
+    } else {
+        return Err(anyhow!("Path '{}' is not valid", source));
+    };
+
+    if let Some(key) = &dec_args.common.key_path {
+        for file in &sources {
+            if same_file::is_same_file(file, key)? {
+                return Err(anyhow!("Refusing to decrypt the key file"));
+            }
+        }
+    }
+
+    if dec_args.common.dry_run {
+        for file in &sources {
+            println!("Would decrypt: {file}");
+        }
+        if dec_args.common.remove_file {
+            println!("Would remove each source after successful decryption");
+        }
+        println!(
+            "Preview: {} to process, {skipped} skipped; no files changed",
+            sources.len()
+        );
+        return Ok(());
+    }
+
     let keyfile_master_key = match &dec_args.common.key_path {
         Some(path) => Some(open_private_key(path)?),
         None => None,
     };
 
-    if is_dir(&dec_args.common.source) {
-        let sources: Vec<String> = WalkDir::new(&dec_args.common.source)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                let path = e.path();
-                path.is_file() && path.extension().is_some_and(|ext| ext == "enc")
-            })
-            .map(|e| e.path().to_string_lossy().to_string())
-            .collect();
-
+    if is_dir(source) {
         let needs_passphrase = sources.iter().any(|s| batch_needs_passphrase(s));
         let passphrase = if needs_passphrase {
             Some(prompt_passphrase(false)?)
@@ -471,6 +503,7 @@ pub fn run(dec_args: DecryptionArgs) -> Result<()> {
         let ctx = DecryptContext {
             keyfile_master_key,
             passphrase,
+            allow_expensive_kdf: dec_args.allow_expensive_kdf,
             argon2_cache: Mutex::new(HashMap::new()),
         };
 
@@ -481,20 +514,36 @@ pub fn run(dec_args: DecryptionArgs) -> Result<()> {
             .progress_chars("#>-"));
 
         let should_remove = dec_args.common.remove_file;
-        sources.into_par_iter().for_each(|file_path| {
-            if let Err(e) = decrypt_file_stream(&ctx, &file_path, should_remove, false) {
-                eprintln!(
-                    "{} Failed to decrypt {}: {}",
-                    style("✗").red().bold(),
-                    style(&file_path).bold(),
-                    e,
-                );
-            }
-            pb.inc(1);
-        });
+        let total = sources.len();
+        let failures: usize = sources
+            .into_par_iter()
+            .map(|file_path| {
+                let failed =
+                    if let Err(e) = decrypt_file_stream(&ctx, &file_path, should_remove, false) {
+                        eprintln!(
+                            "{} Failed to decrypt {}: {}",
+                            style("✗").red().bold(),
+                            style(&file_path).bold(),
+                            e,
+                        );
+                        1
+                    } else {
+                        0
+                    };
+                pb.inc(1);
+                failed
+            })
+            .sum();
 
-        pb.finish_with_message("Decryption complete");
-    } else if is_file(&dec_args.common.source) {
+        pb.finish_and_clear();
+        println!(
+            "Decryption: {} succeeded, {skipped} skipped, {failures} failed",
+            total - failures
+        );
+        if failures > 0 {
+            return Err(anyhow!("Decryption failed for {failures} file(s)"));
+        }
+    } else {
         let needs_passphrase = batch_needs_passphrase(&dec_args.common.source);
         let passphrase = if needs_passphrase {
             Some(prompt_passphrase(false)?)
@@ -505,6 +554,7 @@ pub fn run(dec_args: DecryptionArgs) -> Result<()> {
         let ctx = DecryptContext {
             keyfile_master_key,
             passphrase,
+            allow_expensive_kdf: dec_args.allow_expensive_kdf,
             argon2_cache: Mutex::new(HashMap::new()),
         };
 
@@ -514,12 +564,7 @@ pub fn run(dec_args: DecryptionArgs) -> Result<()> {
             dec_args.common.remove_file,
             true,
         )?;
-    } else {
-        eprintln!(
-            "{} Path '{}' is not valid.",
-            style("✗").red().bold(),
-            style(&dec_args.common.source).bold(),
-        );
+        println!("Decryption: 1 succeeded, 0 skipped, 0 failed");
     }
 
     Ok(())

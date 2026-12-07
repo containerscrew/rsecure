@@ -81,6 +81,12 @@ pub struct EncryptionArgs {
 pub struct DecryptionArgs {
     #[command(flatten)]
     pub common: CommonArgs,
+
+    #[arg(
+        long,
+        help = "Allow Argon2 parameters above the default safety limits (trusted files only)"
+    )]
+    pub allow_expensive_kdf: bool,
 }
 
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
@@ -104,9 +110,15 @@ pub struct CommonArgs {
         long = "remove-file",
         default_value_t = false,
         required = false,
-        help = "Path to the file to remove after encryption or decryption"
+        help = "Remove each source file after successful processing"
     )]
     pub remove_file: bool,
+
+    #[arg(
+        long,
+        help = "List files that would be processed without changing them"
+    )]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]

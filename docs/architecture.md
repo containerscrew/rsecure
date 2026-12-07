@@ -21,14 +21,18 @@ flowchart TD
     cmd -->|CreateKey| ck["create_key::run<br/>write 32-byte AES-256 key"]
     cmd -->|Encrypt| enc["encrypt_file::run"]
     cmd -->|Decrypt| dec["decrypt_file::run"]
+    enc --> preview["--dry-run: list inputs without changes"]
+    dec --> preview
 
     %% --- master key resolution (shared) ---
     subgraph KEY["Master key resolution"]
       opk["open_private_key<br/>(-p keyfile)"]
-      pp["prompt_passphrase<br/>(--passphrase)"] --> argon["derive_master_key_argon2<br/>Argon2id · src/crypto.rs"]
+      pp["prompt_passphrase"]
+      argon["derive_master_key_argon2<br/>Argon2id · src/crypto.rs"]
     end
     enc --> KEY
     dec --> KEY
+    enc --> argon
 
     %% --- file / directory fan-out (rayon) ---
     enc --> fe{"is_file / is_dir"}
@@ -41,6 +45,10 @@ flowchart TD
 
     %% --- decrypt: read header, pick subkey version ---
     dtp --> ph["parse_header<br/>src/format.rs"] --> ver{"version?"}
+    dtp --> resolve["DecryptContext::resolve_master_key_for"]
+    resolve -->|passphrase; cache miss| argon
+    resolve --> limits["Check Argon2 limits unless explicitly overridden"]
+    ver -->|v1| gcmD
     ver -->|v2| dv2["derive_subkey_v2 (HKDF)"]
     ver -->|v3| dv3["derive_subkey_v3 (HKDF)"]
 
@@ -68,36 +76,45 @@ sequenceDiagram
     participant M as main / clap
     participant R as decrypt_file::run
     participant F as file_ops
+    participant D as DecryptContext
     participant H as format::parse_header
     participant K as crypto (Argon2id + HKDF)
     participant G as AES-256-GCM STREAM
 
     U->>M: rsecure decrypt -s file.enc [-p key | --passphrase]
     M->>R: dispatch Commands::Decrypt
-    R->>F: is_file / is_dir (fan-out targets)
+    R->>F: open_private_key or prompt_passphrase as needed
+    Note over R: Select file or directory; build DecryptContext
 
     loop each .enc file
         R->>H: parse_header(file)
-        H-->>R: version, flags, hkdf_salt, argon2 params/salt
-        Note over R,H: AAD = magic+version+flags+chunk_size+salt<br/>tampering fails the first GCM tag
-
-        alt keyfile mode (-p)
-            R->>F: open_private_key → master key
-        else passphrase mode
-            R->>F: prompt_passphrase
-            F->>K: derive_master_key_argon2(pass, salt, params)
-            K-->>R: master key (zeroized)
+        H-->>R: version and applicable header fields
+        R->>D: resolve_master_key_for(header)
+        alt v3 passphrase mode, cache miss
+            Note over D: Check resource limits unless explicitly overridden
+            D->>K: derive_master_key_argon2(pass, salt, params)
+            K-->>D: derived master key
+        else keyfile mode or passphrase cache hit
+            Note over D: Use available key or cached derivation
         end
-
-        R->>K: derive_subkey_v2/v3(master_key, hkdf_salt)
-        K-->>R: per-file AES-256 subkey
-        R->>G: drive_decrypt_loop (128 KiB chunks)
+        D-->>R: master key
+        alt v2 or v3
+            R->>K: derive_subkey_v2/v3(master_key, hkdf_salt)
+            K-->>R: per-file AES-256 subkey
+            Note over R,G: Header bytes are authenticated as AAD
+        else v1 legacy
+            Note over R,G: Use master key and stored nonce; no header AAD
+        end
+        R->>G: drive_decrypt_loop (header chunk size, or 128 KiB for v1)
         Note over R,G: stream must end on encrypt_last;<br/>EOF at a chunk boundary → truncation error
         G-->>R: plaintext chunks (verify tag per chunk)
         opt FLAG_ENCRYPTED_NAME set
             Note over R: NameStrippingWriter peels [u32 len][name],<br/>validate_embedded_name, restore original name
         end
-        R->>F: fs::rename tmp → final ( -r removes .enc )
+        Note over R: Publish temporary file without replacing an existing destination
+        opt -r and successful publication
+            R->>R: Remove source .enc
+        end
     end
 ```
 

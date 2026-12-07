@@ -87,11 +87,17 @@ in concrete terms and where the honest limits sit.
 
 ### Primitives and their post-quantum status
 
-| Primitive     | Classical security | Post-quantum security          | Notes |
-|---------------|--------------------|--------------------------------|-------|
-| AES-256-GCM   | 256-bit key        | ~128-bit (Grover)              | NIST PQC Category 5; part of NSA CNSA 2.0 symmetric baseline. |
-| HKDF-SHA256   | 256-bit preimage   | ~128-bit preimage (Grover)     | Used for per-file subkey derivation only; not for long-lived signatures. |
-| Argon2id      | Memory-hard        | Memory-hard (√ speedup only)   | Symmetric password KDF; unaffected by Shor. See RFC 9106. |
+| Primitive     | Role | Post-quantum considerations |
+|---------------|------|-----------------------------|
+| AES-256-GCM   | Authenticated encryption | NIST uses AES-256 key search as a Category 5 reference. This does not rate the complete GCM construction or this implementation. |
+| HKDF-SHA256   | Per-file subkey derivation | Uses symmetric primitives rather than RSA or elliptic-curve key establishment. |
+| Argon2id      | Passphrase-based master key derivation | Security depends on passphrase entropy and KDF parameters. Quantum attack costs for a memory-hard KDF are not captured by a guaranteed square-root speedup. |
+
+Idealized Grover search gives a quadratic query reduction for unstructured search,
+but that estimate alone does not establish an end-to-end security level for this
+tool. Real attack costs depend on the construction and available resources. NIST
+describes its symmetric standards as significantly less vulnerable to known
+quantum attacks than quantum-vulnerable public-key schemes.
 
 No asymmetric primitives are used anywhere in `rsecure`. There is no RSA, no
 elliptic-curve Diffie–Hellman, no ECDSA, and no X25519 — so Shor's algorithm
@@ -122,7 +128,8 @@ agreement or signing, and rsecure sidesteps it by construction.
 
 ### References
 
-- NSA CNSA 2.0 (2022) — AES-256 and SHA-384+ as post-quantum symmetric baseline.
+- [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final) — transition guidance,
+  symmetric primitives, and post-quantum security categories.
 - NIST FIPS 203 (ML-KEM), FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA) — standardized
   post-quantum asymmetric primitives, referenced here for future work only.
 - NIST SP 800-208 — stateful hash-based signatures (not used by rsecure).
@@ -144,12 +151,11 @@ agreement or signing, and rsecure sidesteps it by construction.
   fails authentication.
 - **No catastrophic nonce reuse across files** — the per-file HKDF subkey makes the
   `(key, nonce)` pair globally unique even with a fixed STREAM nonce.
-- **Best-effort memory hygiene** for secrets. Passphrases, master keys, and
-  derived subkeys are wrapped in [`zeroize`](https://crates.io/crates/zeroize)
-  guards and cleared on drop. This is best-effort — Rust does not guarantee
-  freedom from compiler-introduced copies or spilled stack slots, and swap /
-  hibernation / core dumps can still leak secrets outside the process — but it
-  narrows the residual-memory attack surface.
+- **Best-effort memory hygiene** for some secrets. Passphrases and some master-key
+  buffers use [`zeroize`](https://crates.io/crates/zeroize) guards, and the
+  decryption cache attempts to clear its stored keys on drop. Derived subkey
+  arrays and some other copies are not guarded. Compiler-introduced copies,
+  stack slots, swap, hibernation, or core dumps can also retain secrets.
 - **Header authenticity (v2 and v3).** The entire on-disk header — magic,
   version, and for v3 the flags byte, chunk_size, HKDF salt, and (in passphrase
   mode) the Argon2 parameters and salt — is bound as AAD on every chunk.
@@ -157,13 +163,24 @@ agreement or signing, and rsecure sidesteps it by construction.
   first chunk, before any plaintext is written. There is no downgrade,
   rebinding, or wrong-key-via-salt-swap path that produces valid plaintext.
 - **Post-quantum design intent (symmetric-only).** No RSA, ECDH, ECDSA, or
-  X25519 is used, so Shor's algorithm has nothing to break in the current
-  design. AES-256 and SHA-256 are only reduced to ~128-bit security by
-  Grover. See [Post-Quantum Considerations](#post-quantum-considerations)
-  for the honest limits — this is a design goal, not a certification.
+  X25519 is used in the current design. This avoids direct exposure to Shor's
+  algorithm, but is not a certification or a guarantee of implementation security.
 
 ### What rsecure does NOT guarantee
 
+- **Temporary plaintext and filesystem races.** Decryption writes plaintext to a
+  randomly named temporary file before the entire ciphertext is authenticated.
+  Normal failures clean up the temporary file, but a crash can leave it behind.
+  Publishing refuses existing destinations, but path-based temporary files still
+  require a trusted directory. Publishing is not atomic on every filesystem and
+  can leave an additional temporary link after a crash. Keep independent backups;
+  `-r` removes a file but does not securely erase its contents.
+- **Bounded, but not free, Argon2 work.** A passphrase header supplies parameters
+  before authentication. Decryption defaults to at most 262144 KiB of memory,
+  10 iterations, and 8 lanes per derivation; derivations in a process are serialized.
+  These limits do not bound total work across many files or processes. The
+  `--allow-expensive-kdf` override disables them and should only be used for
+  trusted ciphertext. Files encrypted with higher settings require this override.
 - **Metadata is only partially protected.** By default the leaf filename, the
   directory structure, file sizes, and timestamps all remain visible — only the
   file contents are encrypted. The optional `--hide-name` flag encrypts the

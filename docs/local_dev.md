@@ -5,9 +5,11 @@
 ```bash
 cargo install cargo-zigbuild
 brew install zig # or use apt/pacman/dnf to install zig
-# Comment binary_signs in .goreleaser.yaml for local build
-goreleaser release --snapshot --clean
+goreleaser release --snapshot --clean --skip sign
 ```
+
+This matches the `goreleaser` Makefile target. The snapshot command has not been
+verified on every supported platform.
 
 # Testing the binary in multiple OS
 

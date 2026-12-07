@@ -1,5 +1,5 @@
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{IsTerminal, Read, Write},
     path::Path,
 };
@@ -8,7 +8,10 @@ use anyhow::{Result, anyhow};
 use zeroize::Zeroizing;
 
 pub fn write_to_file(file_path: &str, contents: &[&[u8]]) -> Result<()> {
-    let mut file = File::create(file_path)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file_path)?;
     for content in contents {
         file.write_all(content)?;
     }

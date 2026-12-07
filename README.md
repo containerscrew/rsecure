@@ -5,7 +5,7 @@
 `rsecure` uses `stream` encryption and `rayon` parallelism. The speed of the encryption also depends of your hardware specs (disk speed, CPU speed and number of cores).
 
 > [!IMPORTANT]
-> **Post-quantum is a design goal, not a certification.** `rsecure` is deliberately built on symmetric primitives only — no RSA, no ECDH, no ECDSA, no X25519 — so there is no asymmetric surface for Shor's algorithm to break. AES-256 and SHA-256 are only reduced to ~128-bit security by Grover's algorithm, comfortably above the standard threshold, and AES-256 is part of NSA CNSA 2.0's post-quantum symmetric baseline. This shapes the direction of the project; it is **not** a formal PQ certification. See [Post-Quantum posture](#post-quantum-posture) and [`SECURITY.md`](./SECURITY.md#post-quantum-considerations) for the honest caveats.
+> **Post-quantum is a design goal, not a certification.** `rsecure` uses symmetric primitives rather than RSA or elliptic-curve key exchange. This avoids the current design's direct exposure to Shor's algorithm, but does not guarantee the security of the implementation, passwords, or key distribution. See [Post-Quantum posture](#post-quantum-posture) and [`SECURITY.md`](./SECURITY.md#post-quantum-considerations) for the limitations.
 
 <p align="center" >
     <a href="https://github.com/containerscrew/rsecure/actions/workflows/ci-cd.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/containerscrew/rsecure/ci-cd.yml?branch=main&label=CI"></a>
@@ -55,6 +55,7 @@ rsecure decrypt -p /tmp/rsecure.key -s /tmp/secret.txt.enc -r
 
 > [!WARNING]
 > If you lose the key, the encrypted data is unrecoverable. Read the [Security](#security) section before storing real data.
+> Existing destinations are not overwritten. Work in a trusted directory and keep independent backups, especially when using `-r`.
 
 ## Installation
 
@@ -122,6 +123,8 @@ sudo cp ./target/release/rsecure /usr/local/bin/
 | `rsecure encrypt --passphrase --argon2-memory 65536 --argon2-time 3 -s <path>`           | Tune Argon2id cost (memory in KiB, iterations, `--argon2-parallelism` for lanes) |
 | `rsecure encrypt -r -p /mnt/myusb/rsecure.key -s /home/mydirectory/secret.pdf --hide-name` | Encrypt hiding the filename: the `.enc` gets an opaque random name; use `-r` so the named original is not left behind. Decrypt restores the original name |
 | `rsecure decrypt -s /home/mydirectory/text_to_encrypt.txt.enc`                           | Decrypt a passphrase-encrypted file (auto-detected, prompts for it)  |
+| `rsecure encrypt --passphrase --dry-run -s /home/mydirectory/files/`                      | Preview selected files without prompting or changing files |
+| `rsecure decrypt --allow-expensive-kdf -s /path/to/trusted.enc`                           | Allow Argon2 parameters above the default safety limits for a trusted file |
 
 > [!WARNING]
 > Saving the key in the same local filesystem where you save the encrypted files is not a good idea.
@@ -138,7 +141,9 @@ sudo rsecure encrypt -p /root/rsecure.key -s /home/dcr/Documents/PrivateDocument
 
 > [!IMPORTANT]
 > By default, `rsecure` will not delete the source plain files after encryption to avoid data loss.
-> If you want to delete the source files after encryption, use `-r` flag.
+> If you want to delete the source files after encryption, use `-r` flag. Deletion is not secure erasure.
+> Existing output files are never overwritten; move or remove them yourself before retrying.
+> Directory operations report succeeded, skipped, and failed files and return a nonzero exit code on failure.
 
 ## Security
 
@@ -155,9 +160,8 @@ To report a vulnerability, please use [GitHub Security Advisories](https://githu
 **Where the PQ story is genuinely strong:**
 
 - **No asymmetric crypto anywhere.** rsecure does not use RSA, ECDH, ECDSA, or X25519. Shor's algorithm has nothing to break in the current design. This is the single biggest PQ risk in tools like `age`, `gpg`, or PGP — and rsecure sidesteps it by construction.
-- **AES-256-GCM.** Grover's algorithm reduces AES-256's effective security from 256 to ~128 bits, comfortably above the standard 128-bit threshold. Approved as part of NSA CNSA 2.0's post-quantum symmetric baseline.
-- **HKDF-SHA256** for per-file subkey derivation. Grover reduces preimage resistance from 256 to ~128 bits, still safe. rsecure does not use SHA-256 for long-lived signatures, so CNSA 2.0's preference for SHA-384/512 in signing contexts does not apply here.
-- **Argon2id** for passphrase-mode master key derivation. Symmetric, memory-hard, unaffected by Shor; Grover only offers a √-speedup against the KDF.
+- **AES-256-GCM** and **HKDF-SHA256** use symmetric primitives. NIST considers its symmetric standards significantly less vulnerable to known quantum attacks than vulnerable public-key schemes; AES-256 is a Category 5 reference primitive. This is not a security rating for rsecure or its complete AES-GCM construction.
+- **Argon2id** derives the master key in passphrase mode. Its effective security depends on the passphrase and parameters; quantum attack costs against a memory-hard KDF cannot be summarized as a guaranteed square-root speedup.
 
 **Where the PQ story has limits — be honest about these:**
 
@@ -165,8 +169,10 @@ To report a vulnerability, please use [GitHub Security Advisories](https://githu
 - Legacy on-disk formats (v1, v2) inherit the parameters of their era. The PQ posture applies to files produced by the current version (v3).
 - Side-channel resistance is best-effort, inherited from `aes-gcm`. Not a PQ property, but worth stating alongside other honest caveats.
 - No formal PQ certification exists for this implementation. NIST PQC categories describe primitives; they do not vouch for this specific codebase.
+- Passphrase headers are not authenticated until after key derivation. Decryption limits Argon2 to 262144 KiB, 10 iterations, and 8 lanes by default. `--allow-expensive-kdf` disables these limits; use it only with trusted files.
+- Temporary plaintext can remain after a crash. Use a trusted directory and keep independent backups.
 
-If future features ever require asymmetric crypto (for example, recipient-based encryption), the plan is to reach for NIST PQC standards (ML-KEM / ML-DSA) rather than pre-quantum primitives.
+If future features require asymmetric crypto (for example, recipient-based encryption), evaluate NIST PQC standards for the specific use case. [ML-KEM](https://csrc.nist.gov/pubs/fips/203/final) establishes shared keys; signature schemes serve a different purpose. See [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final) for transition guidance.
 
 ## Development
 

@@ -17,6 +17,7 @@ use anyhow::{Result, anyhow};
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 use zeroize::Zeroizing;
 
@@ -80,27 +81,23 @@ fn encrypt_file_stream(
     } else {
         format!("{source}.enc")
     };
-    let tmp_dest = format!("{final_dest}.tmp");
-
-    match encrypt_to_path(ctx, source, &tmp_dest, show_progress) {
-        Ok(()) => {
-            fs::rename(&tmp_dest, &final_dest)?;
-            if should_remove {
-                fs::remove_file(source)?;
-            }
-            Ok(())
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_dest);
-            Err(e)
-        }
+    let parent = Path::new(source)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    encrypt_to_path(ctx, source, tmp.as_file_mut(), show_progress)?;
+    tmp.persist_noclobber(&final_dest)?;
+    if should_remove {
+        fs::remove_file(source)?;
     }
+    Ok(())
 }
 
 fn encrypt_to_path(
     ctx: &EncryptContext,
     source: &str,
-    tmp_dest: &str,
+    dest_file: &mut File,
     show_progress: bool,
 ) -> Result<()> {
     let mut hkdf_salt = [0u8; HKDF_SALT_LEN];
@@ -150,7 +147,6 @@ fn encrypt_to_path(
     let total_plaintext = file_size + name_prefix.len() as u64;
     // Read the name prefix first, then the file contents, as one logical stream.
     let mut reader = Cursor::new(name_prefix).chain(source_file);
-    let mut dest_file = File::create(tmp_dest)?;
     dest_file.write_all(&header)?;
 
     let pb = if show_progress {
@@ -219,6 +215,61 @@ pub fn run(enc_args: EncryptionArgs) -> Result<()> {
         _ => {}
     }
 
+    let source = &enc_args.common.source;
+    let mut skipped = 0usize;
+    let files_to_process = if is_dir(source) {
+        let mut files = Vec::new();
+        for entry in WalkDir::new(source) {
+            let entry = entry?;
+            if !entry.path().is_file() {
+                continue;
+            }
+            if is_excluded(entry.path(), enc_args.exclude_dir.as_deref().unwrap_or(&[]))
+                || entry.path().extension().is_some_and(|ext| ext == "enc")
+            {
+                skipped += 1;
+                continue;
+            }
+            if let Some(key) = &key_path
+                && same_file::is_same_file(entry.path(), key)?
+            {
+                skipped += 1;
+                continue;
+            }
+            files.push(entry.path().to_string_lossy().to_string());
+        }
+        files
+    } else if is_file(source) {
+        if source.ends_with(".enc") {
+            return Err(anyhow!(
+                "'{}' already has a .enc extension; refusing to re-encrypt",
+                source
+            ));
+        }
+        if let Some(key) = &key_path
+            && same_file::is_same_file(source, key)?
+        {
+            return Err(anyhow!("Refusing to encrypt the key file"));
+        }
+        vec![source.clone()]
+    } else {
+        return Err(anyhow!("Path '{}' is not valid", source));
+    };
+
+    if enc_args.common.dry_run {
+        for file in &files_to_process {
+            println!("Would encrypt: {file}");
+        }
+        if enc_args.common.remove_file {
+            println!("Would remove each source after successful encryption");
+        }
+        println!(
+            "Preview: {} to process, {skipped} skipped; no files changed",
+            files_to_process.len()
+        );
+        return Ok(());
+    }
+
     // Resolve master key once.
     let master_key: Zeroizing<Vec<u8>>;
     let passphrase_meta;
@@ -253,58 +304,51 @@ pub fn run(enc_args: EncryptionArgs) -> Result<()> {
         hide_name: enc_args.hide_name,
     };
 
-    if is_dir(&enc_args.common.source) {
-        let files_to_process: Vec<_> = WalkDir::new(&enc_args.common.source)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_file())
-            .filter(|e| !is_excluded(e.path(), enc_args.exclude_dir.as_deref().unwrap_or(&[])))
-            .map(|e| e.path().to_string_lossy().to_string())
-            .filter(|path| !path.ends_with(".enc"))
-            .collect();
-
+    if is_dir(source) {
         let pb = ProgressBar::new(files_to_process.len() as u64);
         pb.set_style(ProgressStyle::default_bar()
             .template("{spinner:.green} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {pos}/{len} files ({eta})")
             .unwrap()
             .progress_chars("#>-"));
 
-        files_to_process.into_par_iter().for_each(|file_path| {
-            if let Err(e) =
-                encrypt_file_stream(&ctx, &file_path, enc_args.common.remove_file, false)
-            {
-                eprintln!(
-                    "{} Failed to encrypt {}: {}",
-                    style("✗").red().bold(),
-                    style(&file_path).bold(),
-                    e,
-                );
-            }
-            pb.inc(1);
-        });
+        let total = files_to_process.len();
+        let failures: usize = files_to_process
+            .into_par_iter()
+            .map(|file_path| {
+                let failed = if let Err(e) =
+                    encrypt_file_stream(&ctx, &file_path, enc_args.common.remove_file, false)
+                {
+                    eprintln!(
+                        "{} Failed to encrypt {}: {}",
+                        style("✗").red().bold(),
+                        style(&file_path).bold(),
+                        e,
+                    );
+                    1
+                } else {
+                    0
+                };
+                pb.inc(1);
+                failed
+            })
+            .sum();
 
-        pb.finish_with_message("Encryption complete");
-    } else if is_file(&enc_args.common.source) {
-        if enc_args.common.source.ends_with(".enc") {
-            eprintln!(
-                "{} '{}' already has a .enc extension; refusing to re-encrypt.",
-                style("!").yellow().bold(),
-                style(&enc_args.common.source).bold(),
-            );
-        } else {
-            encrypt_file_stream(
-                &ctx,
-                &enc_args.common.source,
-                enc_args.common.remove_file,
-                true,
-            )?;
+        pb.finish_and_clear();
+        println!(
+            "Encryption: {} succeeded, {skipped} skipped, {failures} failed",
+            total - failures
+        );
+        if failures > 0 {
+            return Err(anyhow!("Encryption failed for {failures} file(s)"));
         }
     } else {
-        eprintln!(
-            "{} Path '{}' is not valid.",
-            style("✗").red().bold(),
-            style(&enc_args.common.source).bold(),
-        );
+        encrypt_file_stream(
+            &ctx,
+            &enc_args.common.source,
+            enc_args.common.remove_file,
+            true,
+        )?;
+        println!("Encryption: 1 succeeded, 0 skipped, 0 failed");
     }
 
     Ok(())

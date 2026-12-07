@@ -8,6 +8,30 @@
 - update changelog for v0.2.0 - (53584da) - containerscrew
 
 - - -
+## 0.10.0 - 2026-12-07
+#### Features
+- harden file operations and add dry run - (836d3b8) - containerscrew
+#### Miscellaneous Chores
+- (**deps**) bump clap from 4.6.9 to 4.6.10 - (11310e6) - dependabot[bot]
+- (**deps**) bump anyhow from 1.0.103 to 1.0.105 - (cbe27a6) - dependabot[bot]
+- (**deps**) bump walkdir from 2.5.0 to 2.5.1 - (21d2cbb) - dependabot[bot]
+- (**deps**) bump clap from 4.6.8 to 4.6.9 - (4fb222a) - dependabot[bot]
+- (**deps**) bump zeroize from 1.9.1 to 1.9.2 - (10c06e5) - dependabot[bot]
+- (**deps**) bump clap from 4.6.7 to 4.6.8 - (c4bc77b) - dependabot[bot]
+- (**deps**) bump rpassword from 7.5.4 to 7.5.5 - (4357cc7) - dependabot[bot]
+- (**deps**) bump sha2 from 0.11.0 to 0.11.1 - (4c265a5) - dependabot[bot]
+- (**deps**) bump zeroize from 1.9.0 to 1.9.1 - (7593281) - dependabot[bot]
+- (**deps**) bump clap from 4.6.6 to 4.6.7 - (2f762b0) - dependabot[bot]
+- (**deps**) bump console from 0.16.4 to 0.16.6 - (d99a247) - dependabot[bot]
+- (**deps**) bump argon2 from 0.5.3 to 0.6.0 - (b691762) - dependabot[bot]
+- (**deps**) bump clap from 4.6.5 to 4.6.6 - (e76327a) - dependabot[bot]
+- (**deps**) bump clap from 4.6.4 to 4.6.5 - (ad064bb) - dependabot[bot]
+- (**deps**) bump clap from 4.6.3 to 4.6.4 - (6b174a5) - dependabot[bot]
+- (**deps**) bump clap from 4.6.2 to 4.6.3 - (b136203) - dependabot[bot]
+- (**deps**) bump clap from 4.6.1 to 4.6.2 - (132e299) - dependabot[bot]
+
+- - -
+
 ## 0.9.0 - 2026-07-10
 #### Features
 - (**encrypt**) add --hide-name to encrypt the original filename and write opaque .enc names - (f652118) - containerscrew

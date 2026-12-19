@@ -12,8 +12,9 @@ use crate::format::{
     NAME_LEN_PREFIX, STREAM_SALT_LEN,
 };
 use crate::utils::{fill_buffer, is_dir, is_file};
+use aead_stream::DecryptorBE32;
 use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::{KeyInit, Payload, stream};
+use aes_gcm::aead::{KeyInit, Payload};
 use anyhow::{Result, anyhow};
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -38,7 +39,7 @@ struct DecryptContext {
 impl Drop for DecryptContext {
     fn drop(&mut self) {
         if let Ok(mut cache) = self.argon2_cache.lock() {
-            for (_, v) in cache.iter_mut() {
+            for v in cache.values_mut() {
                 v.zeroize();
             }
         }
@@ -182,9 +183,9 @@ fn decrypt_to_path(
 
     let cipher = match &header {
         Header::V1Legacy { nonce } => {
-            let key = aes_gcm::Key::<Aes256Gcm>::from_slice(master_key.as_bytes());
-            let cipher = Aes256Gcm::new(key);
-            let decryptor = stream::DecryptorBE32::from_aead(cipher, &(*nonce).into());
+            let cipher = Aes256Gcm::new_from_slice(master_key.as_bytes())
+                .map_err(|_| anyhow!("Expected a 32-byte AES key"))?;
+            let decryptor = DecryptorBE32::from_aead(cipher, &(*nonce).into());
             let mut buffer = vec![0u8; CHUNK_SIZE as usize + AEAD_TAG_LEN];
             let pb = build_decrypt_progress(file_size, header_offset, show_progress);
             // v1 never carries an embedded name.
@@ -200,18 +201,16 @@ fn decrypt_to_path(
         }
         Header::V2 { hkdf_salt, .. } => {
             let subkey = derive_subkey_v2(master_key.as_bytes(), hkdf_salt)?;
-            let key = aes_gcm::Key::<Aes256Gcm>::from_slice(&subkey);
-            Aes256Gcm::new(key)
+            Aes256Gcm::new((&subkey).into())
         }
         Header::V3Keyfile { hkdf_salt, .. } | Header::V3Passphrase { hkdf_salt, .. } => {
             let subkey = derive_subkey_v3(master_key.as_bytes(), hkdf_salt)?;
-            let key = aes_gcm::Key::<Aes256Gcm>::from_slice(&subkey);
-            Aes256Gcm::new(key)
+            Aes256Gcm::new((&subkey).into())
         }
     };
 
     let stream_salt = [0u8; STREAM_SALT_LEN];
-    let decryptor = stream::DecryptorBE32::from_aead(cipher, &stream_salt.into());
+    let decryptor = DecryptorBE32::from_aead(cipher, &stream_salt.into());
 
     let chunk_size = header.chunk_size();
     let aad = header.aad();
@@ -367,7 +366,7 @@ impl<W: Write> Write for NameStrippingWriter<W> {
 fn drive_decrypt_loop<W: Write>(
     source_file: &mut File,
     dest_file: &mut W,
-    mut decryptor: stream::DecryptorBE32<Aes256Gcm>,
+    mut decryptor: DecryptorBE32<Aes256Gcm>,
     buffer: &mut [u8],
     aad: &[u8],
     pb: Option<ProgressBar>,

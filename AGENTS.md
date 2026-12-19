@@ -8,8 +8,9 @@ beyond a quick reference belongs in a dedicated doc and should be linked from he
 
 `rsecure` is a small Rust CLI for file encryption using AES-256-GCM via the
 [`aes-gcm`](https://crates.io/crates/aes-gcm) crate. It encrypts and decrypts files
-or directories in 128 KiB chunks using STREAM (`EncryptorBE32`), parallelized with
-`rayon` and shown via `indicatif` progress bars. CLI parsing is `clap` derive.
+or directories in 128 KiB chunks using the [`aead-stream`](https://crates.io/crates/aead-stream)
+crate (`EncryptorBE32`), parallelized with `rayon` and shown via `indicatif`
+progress bars. CLI parsing is `clap` derive.
 
 The master key comes from one of two sources:
 
@@ -47,8 +48,8 @@ Source layout:
 
 ## Setup & common commands
 
-Rust toolchain is pinned via `rust-toolchain.toml` (currently 1.96.0). Use the
-`Makefile` targets when possible — they match what CI runs.
+Rust toolchain is pinned to 1.100.1 in `rust-toolchain.toml` and CI. The minimum
+supported version in `Cargo.toml` is 1.96.0. Use the `Makefile` targets when possible.
 
 ```bash
 make test         # cargo nextest run

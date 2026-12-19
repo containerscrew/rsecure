@@ -12,8 +12,10 @@ keywords = ["encryption", "aes-gcm", "cli", "security", "cryptography"]
 categories = ["command-line-utilities", "cryptography"]
 
 [dependencies]
-aes-gcm = { version = "0.10.3", features = ["stream"] }
+aead-stream = { version = "0.6.0", features = ["alloc"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes"] }
 argon2 = "0.6.0"
+getrandom = "0.4.4"
 hkdf = "0.13.0"
 rpassword = "7.4.0"
 sha2 = "0.11.0"
@@ -33,4 +35,3 @@ strip = "debuginfo"
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
-aes-gcm = { version = "0.10.3", features = ["stream"] }

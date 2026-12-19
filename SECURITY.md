@@ -16,7 +16,7 @@ Check the latest release at https://github.com/containerscrew/rsecure/releases.
 | Element             | Value |
 |---------------------|-------|
 | Cipher              | AES-256-GCM (256-bit key, 128-bit tag) |
-| Construction        | STREAM (chunked AEAD) via `aes_gcm::aead::stream::EncryptorBE32` |
+| Construction        | STREAM (chunked AEAD) via `aead_stream::EncryptorBE32` |
 | Chunk size          | 131072 bytes (128 KiB), declared per-file in the header |
 | Key derivation      | HKDF-SHA256(ikm=master_key, salt=random 32 B per file, info=`"rsecure-v3-aes256gcm-stream"`) → 32-byte AES-256 subkey |
 | STREAM nonce        | Fixed all-zero 7-byte salt; uniqueness is provided by the per-file HKDF subkey, with STREAM's 4-byte BE32 counter ensuring uniqueness across chunks within the file |
@@ -73,9 +73,9 @@ allocation.
 `rsecure decrypt` reads both transparently; the dispatcher picks the right
 code path from the magic + version. New encryptions always use v3.
 
-The cryptographic primitives are provided by the [`aes-gcm`][aes-gcm-crate],
-[`hkdf`][hkdf-crate], and [`argon2`][argon2-crate] crates from [RustCrypto],
-widely-used, audited, pure-Rust implementations.
+The [RustCrypto] crates [`aes-gcm`][aes-gcm-crate], [`hkdf`][hkdf-crate], and
+[`argon2`][argon2-crate] provide the cryptographic primitives.
+[`aead-stream`][aead-stream-crate] provides the STREAM construction.
 
 ## Post-Quantum Considerations
 
@@ -238,6 +238,7 @@ before public disclosure.
 
 [aes-gcm]: https://en.wikipedia.org/wiki/Galois/Counter_Mode
 [aes-gcm-crate]: https://crates.io/crates/aes-gcm
+[aead-stream-crate]: https://crates.io/crates/aead-stream
 [hkdf-crate]: https://crates.io/crates/hkdf
 [argon2-crate]: https://crates.io/crates/argon2
 [RustCrypto]: https://github.com/RustCrypto

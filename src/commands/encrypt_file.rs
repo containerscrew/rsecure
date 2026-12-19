@@ -10,10 +10,9 @@ use crate::format::{
     NAME_LEN_PREFIX, STREAM_SALT_LEN,
 };
 use crate::utils::{fill_buffer, is_dir, is_file};
-use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::rand_core::RngCore;
-use aes_gcm::aead::{KeyInit, OsRng, Payload, stream};
-use anyhow::{Result, anyhow};
+use aead_stream::EncryptorBE32;
+use aes_gcm::{Aes256Gcm, aead::Payload};
+use anyhow::{Context, Result, anyhow};
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -57,17 +56,18 @@ struct EncryptContext {
 /// Build an opaque `<32 hex>.enc` path in the same directory as `source`, so a
 /// hidden-name ciphertext leaks nothing about the original filename through its
 /// own name.
-fn opaque_enc_path(source: &str) -> String {
+fn opaque_enc_path(source: &str) -> Result<String> {
     let mut rand = [0u8; 16];
-    OsRng.fill_bytes(&mut rand);
+    getrandom::fill(&mut rand).context("Could not generate an opaque filename")?;
     let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
     let name = format!("{hex}.enc");
-    match Path::new(source).parent() {
+    let dest = match Path::new(source).parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
             parent.join(name).to_string_lossy().into_owned()
         }
         _ => name,
-    }
+    };
+    Ok(dest)
 }
 
 fn encrypt_file_stream(
@@ -77,7 +77,7 @@ fn encrypt_file_stream(
     show_progress: bool,
 ) -> Result<()> {
     let final_dest = if ctx.hide_name {
-        opaque_enc_path(source)
+        opaque_enc_path(source)?
     } else {
         format!("{source}.enc")
     };
@@ -101,14 +101,11 @@ fn encrypt_to_path(
     show_progress: bool,
 ) -> Result<()> {
     let mut hkdf_salt = [0u8; HKDF_SALT_LEN];
-    OsRng.fill_bytes(&mut hkdf_salt);
+    getrandom::fill(&mut hkdf_salt).context("Could not generate the per-file HKDF salt")?;
 
     let subkey = derive_subkey_v3(&ctx.master_key, &hkdf_salt)?;
-    let key = aes_gcm::Key::<Aes256Gcm>::from_slice(&subkey);
-    let cipher = Aes256Gcm::new(key);
-
     let stream_salt = [0u8; STREAM_SALT_LEN];
-    let mut encryptor = stream::EncryptorBE32::from_aead(cipher, &stream_salt.into());
+    let mut encryptor = EncryptorBE32::<Aes256Gcm>::new((&subkey).into(), &stream_salt.into());
 
     // When hiding the name, prepend `[u32 LE name_len][name]` to the plaintext
     // stream so the filename is encrypted and authenticated alongside the file
@@ -282,7 +279,7 @@ pub fn run(enc_args: EncryptionArgs) -> Result<()> {
             p_cost: enc_args.argon2_p_cost,
         };
         let mut argon2_salt = [0u8; ARGON2_SALT_LEN];
-        OsRng.fill_bytes(&mut argon2_salt);
+        getrandom::fill(&mut argon2_salt).context("Could not generate the Argon2 salt")?;
         let mk = derive_master_key_argon2(&passphrase, &argon2_salt, &params)?;
         master_key = Zeroizing::new(mk.to_vec());
         passphrase_meta = Some((params, argon2_salt));

@@ -1,13 +1,14 @@
 use crate::cli::CreateKeyArgs;
 use crate::file_ops::write_to_file;
-use aes_gcm::aead::OsRng;
-use aes_gcm::{Aes256Gcm, KeyInit};
+use anyhow::Context;
 use console::style;
+use zeroize::Zeroizing;
 
 pub fn run(crt_args: CreateKeyArgs) -> anyhow::Result<()> {
-    let key = Aes256Gcm::generate_key(OsRng);
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut key[..]).context("Could not generate an AES key")?;
 
-    write_to_file(&crt_args.output, &[key.as_slice()])?;
+    write_to_file(&crt_args.output, &[&key[..]])?;
 
     println!(
         "{} AES key generated and saved to {}",

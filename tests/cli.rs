@@ -1,5 +1,3 @@
-use aes_gcm::aead::stream::EncryptorBE32;
-use aes_gcm::{Aes256Gcm, KeyInit};
 use assert_cmd::cargo::cargo_bin_cmd;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -104,31 +102,43 @@ fn encrypt_decrypt_roundtrip_multi_chunk() {
 #[test]
 fn decrypts_legacy_v1_aes_gcm_file() {
     // Files produced by rsecure <= 0.5.0 had no magic header: just 7 random
-    // nonce bytes followed by AES-256-GCM STREAM ciphertext. Construct one
-    // here and verify the current binary still decrypts it.
-    let dir = tempdir().unwrap();
+    // nonce bytes followed by AES-256-GCM STREAM ciphertext.
+    // This fixture was generated with aes-gcm 0.10.3's STREAM implementation.
+    let ciphertext = [
+        0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0xc5, 0x29, 0x49, 0xb7, 0xc0, 0xd2, 0x4c, 0x04,
+        0xb1, 0xb7, 0x42, 0x71, 0xe4, 0x7a, 0x63, 0x68, 0xcd, 0x8c, 0x9d, 0x5b, 0xdd, 0x12, 0x7c,
+        0x6c, 0xcb, 0xed, 0x87, 0xec, 0xe2, 0x0e, 0x98, 0xe5, 0x44, 0x88, 0x04, 0x31, 0x1c, 0x44,
+        0x9f, 0x7c, 0x59, 0x4f, 0x37, 0xc2, 0x2e, 0x54, 0xe2, 0x46, 0xa9, 0x9f, 0x38, 0xd5, 0x74,
+        0xd9, 0x2d, 0xd1, 0x5b, 0xbb, 0x3a, 0x29, 0x5e, 0xd8, 0x9a, 0x26, 0xb7, 0x22, 0x31, 0xd7,
+    ];
+    assert_legacy_decrypt(
+        &ciphertext,
+        b"plaintext encrypted with rsecure 0.5.0 legacy format",
+    );
+}
 
+#[test]
+fn decrypts_legacy_v2_aes_gcm_file() {
+    // Generated with aes-gcm 0.10.3's STREAM implementation. The v2 header
+    // declares 16-byte chunks and is authenticated by both chunks.
+    let header = [b"RSEC\x02".as_slice(), &16u32.to_le_bytes(), &[0x35; 32]].concat();
+    let chunks = [
+        0x88, 0x88, 0xa7, 0x59, 0x7b, 0x87, 0xe4, 0xca, 0xa6, 0x06, 0xaf, 0xe5, 0xf9, 0xf8, 0x07,
+        0x7b, 0x93, 0x5d, 0x58, 0x1a, 0x87, 0x5f, 0x6f, 0xbf, 0xbe, 0xff, 0x12, 0x0a, 0xa3, 0xd3,
+        0x5c, 0xa6, 0x7f, 0xb7, 0xd4, 0xab, 0x70, 0x3d, 0x12, 0xee, 0x93, 0x65, 0x0b, 0x62, 0xb5,
+        0x13, 0xdf, 0xc9, 0x0c, 0x7d, 0x09, 0x64, 0xd3,
+    ];
+    let ciphertext = [header.as_slice(), &chunks].concat();
+    assert_legacy_decrypt(&ciphertext, b"legacy v2 stream test");
+}
+
+fn assert_legacy_decrypt(ciphertext: &[u8], plaintext: &[u8]) {
+    let dir = tempdir().unwrap();
     let key_path = dir.path().join("key.bin");
     let enc_path = dir.path().join("oldfile.txt.enc");
     let dest_path = dir.path().join("oldfile.txt");
-
-    let key_bytes = [0x42u8; 32];
-    fs::write(&key_path, key_bytes).unwrap();
-
-    let payload = b"plaintext encrypted with rsecure 0.5.0 legacy format" as &[u8];
-
-    // Fixed nonce that does not collide with the v2 magic "RSEC".
-    let nonce: [u8; 7] = [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00];
-
-    let key = aes_gcm::Key::<Aes256Gcm>::from_slice(&key_bytes);
-    let cipher = Aes256Gcm::new(key);
-    let encryptor = EncryptorBE32::from_aead(cipher, &nonce.into());
-    let ciphertext = encryptor.encrypt_last(payload).unwrap();
-
-    let mut f = fs::File::create(&enc_path).unwrap();
-    f.write_all(&nonce).unwrap();
-    f.write_all(&ciphertext).unwrap();
-    drop(f);
+    fs::write(&key_path, [0x42; 32]).unwrap();
+    fs::write(&enc_path, ciphertext).unwrap();
 
     cargo_bin_cmd!("rsecure")
         .args([
@@ -142,7 +152,7 @@ fn decrypts_legacy_v1_aes_gcm_file() {
         .success();
 
     let decrypted = fs::read(&dest_path).unwrap();
-    assert_eq!(decrypted.as_slice(), payload);
+    assert_eq!(decrypted.as_slice(), plaintext);
 }
 
 #[test]
